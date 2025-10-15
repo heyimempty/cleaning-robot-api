@@ -1,12 +1,11 @@
-# src/cleaning_robot/services/robot_service.py
 from __future__ import annotations
 
 import json
-from typing import Dict, Set, Tuple, Optional
+from typing import Dict, Iterable, Set, Tuple, Optional
 
-from sqlmodel import Session, select
+from sqlmodel import Session
 
-from src.cleaning_robot.database.models.map import Map
+from src.cleaning_robot.database.crud.map import MapCRUD
 
 
 def _parse_txt(content_str: str) -> Dict:
@@ -37,65 +36,62 @@ def _parse_json(content_str: str) -> Dict:
     return {"grid": grid, "rows": rows, "cols": cols}
 
 
-def parse_map(file_content: bytes, file_type: str, db: Session) -> Dict:
-    """
-    Lê o ficheiro (txt/json), valida e CONVERTE p/ estrutura interna,
-    depois persiste na BD (tabela maps) e devolve o dicionário.
-    """
+def parse_map_content(file_content: bytes, file_type: str) -> Dict:
+    if not file_type:
+        raise ValueError("Unsupported file type. Use .txt or .json.")
     try:
         content_str = file_content.decode("utf-8")
-        if file_type == "txt":
-            map_data = _parse_txt(content_str)
-        elif file_type == "json":
-            map_data = _parse_json(content_str)
-        else:
-            raise ValueError("Unsupported file type. Use .txt or .json.")
+    except UnicodeDecodeError as e:
+        raise ValueError("File must be UTF-8 encoded.") from e
 
-        # Persistir na BD
-        serialized = json.dumps(map_data).encode("utf-8")
-        db_map = Map(data=serialized, rows=map_data["rows"], cols=map_data["cols"])
-        db.add(db_map)
-        db.commit()
-        db.refresh(db_map)
+    if file_type == "txt":
+        return _parse_txt(content_str)
+    if file_type == "json":
+        return _parse_json(content_str)
+    raise ValueError("Unsupported file type. Use .txt or .json.")
 
-        # (opcional) incluir o id do mapa na resposta
-        map_data["_map_id"] = db_map.id
-        return map_data
 
-    except Exception as e:
-        # Em caso de erro, tentar rollback (caso tenha havido add)
-        try:
-            db.rollback()
-        except Exception:
-            pass
-        raise ValueError(f"Failed to parse map: {e}") from e
+def serialize_map(map_data: Dict) -> bytes:
+    return json.dumps(map_data).encode("utf-8")
 
 
 def get_current_map(db: Session) -> Optional[Dict]:
-    """
-    Vai buscar o mapa mais recente.
-    """
-    # select + order_by (SQLModel)
-    stmt = select(Map).order_by(Map.id.desc())
-    latest_map = db.exec(stmt).first()
-    if not latest_map:
+    maps_crud = MapCRUD()
+    latest = maps_crud.get_latest(db)
+    if not latest:
         return None
-    return json.loads(latest_map.data.decode("utf-8"))
+    return json.loads(latest.data.decode("utf-8"))
 
 
 def simulate_cleaning(
-    start_x: int, start_y: int, actions: list, map_data: Dict
+    start_x: int,
+    start_y: int,
+    actions: list,
+    map_data: Dict,
+    *,
+    premium: bool = False,
+    previously_clean: Iterable[tuple[int, int]] | None = None,
 ) -> Tuple[Set[Tuple[int, int]], int]:
-    cleaned_tiles: Set[Tuple[int, int]] = {(start_x, start_y)}
+    prev = set(previously_clean or [])
+    cleaned_tiles: Set[Tuple[int, int]] = set()
     current_x, current_y = start_x, start_y
     action_count = 0
+
+    def validate(nx: int, ny: int):
+        if not (0 <= nx < map_data["cols"] and 0 <= ny < map_data["rows"]):
+            raise ValueError("Collision detected")
+        if not map_data["grid"][ny][nx]:
+            raise ValueError("Collision detected")
+
+    validate(current_x, current_y)
+    if not (premium and (current_x, current_y) in prev):
+        cleaned_tiles.add((current_x, current_y))
 
     for action in actions:
         direction = action.direction.lower()
         steps = int(action.steps)
         if direction not in {"north", "east", "south", "west"}:
             raise ValueError("Invalid direction")
-
         dx, dy = {"north": (0, -1), "east": (1, 0), "south": (0, 1), "west": (-1, 0)}[
             direction
         ]
@@ -103,11 +99,10 @@ def simulate_cleaning(
         for _ in range(steps):
             action_count += 1
             nx, ny = current_x + dx, current_y + dy
-            if not (0 <= nx < map_data["cols"] and 0 <= ny < map_data["rows"]):
-                raise ValueError("Collision detected")
-            if not map_data["grid"][ny][nx]:
-                raise ValueError("Collision detected")
+            validate(nx, ny)
             current_x, current_y = nx, ny
+            if premium and (nx, ny) in prev:
+                continue
             cleaned_tiles.add((current_x, current_y))
 
     return cleaned_tiles, action_count
