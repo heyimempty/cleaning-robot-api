@@ -1,4 +1,3 @@
-# src/cleaning_robot/api/v1/router.py
 from fastapi import APIRouter
 from src.cleaning_robot.api.v1.endpoints.set_map import router as map_router
 from src.cleaning_robot.api.v1.endpoints.clean import router as clean_router
